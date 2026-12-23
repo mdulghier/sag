@@ -1,0 +1,379 @@
+namespace sag
+
+priv fn startup(client: std.os.Fd, mut front: Input, p: Policy, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..3 {
+        let request = frame(mut front, client, true, 10_000, deadline)?
+        if request.len() < 8 { return false }
+        let code = std.bytes.load_u32_be(request.view_of(), 4)
+        if request.len() == 8 && (code == 80877103 || code == 80877104) {
+            // SSLRequest or GSSENCRequest. This sidecar only speaks loopback TCP.
+            let no = std.bytes.Bytes.new()
+            no.push_byte('N')
+            send(client, no, deadline)?
+            continue
+        }
+        return code == 196608 && identity(p, request.view_of()[8..])
+    }
+    false
+}
+
+priv fn busy(client: std.os.Fd, p: Policy)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let front = Input { bytes: std.bytes.Bytes.new() }
+    let deadline = std.sys.Clock.now() + 500_000_000
+    let _ = startup(client, mut front, p, deadline)?
+    send(client, message('E', "SFATAL\0VFATAL\0C53300\0MSAG connection limit reached\0\0"), deadline)?
+}
+
+// Whether a guard query returns a row.
+priv fn passes(db: std.os.Fd, mut back: Input, guard: str, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    send(db, message('Q', "$guard\0"), deadline)?
+    let ok = false
+    loop {
+        let reply = frame(mut back, db, false, 65536, deadline)?
+        match reply.view_of()[0] {
+            'D' => ok = true
+            'Z' => return ok
+            'T' | 'C' | 'N' | 'S' => ()
+            _ => return false
+        }
+    }
+}
+
+// The operator must still restrict object grants, memberships and functions.
+priv fn role_guard(readonly: bool) -> str {
+    let guard = "SELECT 1 FROM pg_catalog.pg_roles r WHERE rolname = current_user AND current_user = session_user"
+    guard.push(" AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)")
+    guard.push(" AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)")
+    if readonly { guard.push(" AND current_setting('transaction_read_only') = 'on'") }
+    guard
+}
+
+// The backend verifies the client's SCRAM proof. Never solicit a plaintext
+// password, accept trust authentication, or forward arbitrary frames here.
+// Withholds ReadyForQuery until the guards pass. Returns why it refused.
+priv fn authenticate(client: std.os.Fd, db: std.os.Fd, mut front: Input, mut back: Input, p: Policy, deadline: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    for kind in [10u32, 11, 12, 0] {
+        let auth = frame(mut back, db, false, 65536, deadline)?
+        let tag = auth.view_of()[0]
+        if tag == 'E' {
+            send(client, auth, deadline)?
+            return .Some(error_note(auth.view_of()))
+        }
+        if tag != 'R' || auth.len() < 9 || std.bytes.load_u32_be(auth.view_of(), 5) != kind {
+            return refuse(client, "the database role must use SCRAM-SHA-256", deadline)?
+        }
+        send(client, auth, deadline)?
+        if kind == 10 || kind == 11 {
+            let proof = frame(mut front, client, false, 16384, deadline)?
+            if proof.view_of()[0] != 'p' { return .Some("unexpected login message") }
+            send(db, proof, deadline)?
+        }
+    }
+    loop {
+        let status = frame(mut back, db, false, 65536, deadline)?
+        let tag = status.view_of()[0]
+        if tag == 'Z' {
+            if !passes(db, mut back, role_guard(read_only(p)), deadline)? {
+                return refuse(client, "the database role has elevated rights or memberships", deadline)?
+            }
+            if !passes(db, mut back, schema_guard(p.tables), deadline)? {
+                return refuse(client, "the policy names a table or column that does not exist", deadline)?
+            }
+        }
+        send(client, status, deadline)?
+        if tag == 'Z' { return .None }
+        if tag == 'E' { return .Some(error_note(status.view_of())) }
+    }
+}
+
+priv fn refuse(client: std.os.Fd, reason: str, deadline: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    send(client, denied(true, reason), deadline)?
+    .Some(reason.clone())
+}
+
+// Simple Query and extended Parse are the only SQL entry points. Treat the
+// statement name and SQL as distinct C strings. Reject trailing/smuggled data.
+priv fn approve(p: Policy, packet: [u8]) fails { Refused } {
+    let parse = packet[0] == 'P'
+    let start = if parse { std.bytes.find_byte(packet, 5, packet.len(), 0) + 1 } else { 5 }
+    if start >= packet.len() { fail Refused { reason: "malformed message" } }
+    let end = std.bytes.find_byte(packet, start, packet.len(), 0)
+    if end == packet.len() { fail Refused { reason: "malformed message" } }
+    if parse {
+        if end + 3 > packet.len() { fail Refused { reason: "malformed message" } }
+        let n = std.bytes.load_u16_be(packet, end + 1).to_u64()
+        if end + 3 + n * 4 != packet.len() { fail Refused { reason: "malformed message" } }
+        // Unspecified or standard built-in parameter types. Client-selected
+        // extension types can invoke arbitrary input functions during Bind.
+        for i in 0..n {
+            match std.bytes.load_u32_be(packet, end + 3 + i * 4) {
+                // Unspecified, bool, bytea, numbers, text, char, varchar, uuid, json and jsonb.
+                0 | 16 | 17 | 20 | 21 | 23 | 25 | 700 | 701 | 1700 | 1042 | 1043 | 2950 | 114 | 3802 => ()
+                // Date, time, timestamps, interval and time with time zone.
+                1082 | 1083 | 1114 | 1184 | 1186 | 1266 => ()
+                // Arrays of the same built-in scalar types.
+                1000 | 1001 | 1016 | 1005 | 1007 | 1009 | 1021 | 1022 | 1231 | 1014 | 1015 | 2951 | 199 | 3807 => ()
+                1182 | 1183 | 1115 | 1185 | 1187 | 1270 => ()
+                _ => fail Refused { reason: "unsupported parameter type" }
+            }
+        }
+    } else if end + 1 != packet.len() { fail Refused { reason: "malformed message" } }
+    let sql = std.bytes.to_str(packet[start..end]) ?? { fail Refused { reason: "malformed message" } }
+    authorize(p, sql)?
+}
+
+// The SQL text of a Query or Parse message, for the audit log.
+priv fn sql_text(packet: [u8]) -> str {
+    let start: u64 = 5
+    if packet[0] == 'P' { start = std.num.min(std.bytes.find_byte(packet, 5, packet.len(), 0) + 1, packet.len()) }
+    cstring(packet, start) ?? "(malformed message)"
+}
+
+// Force the same transaction abort and discard-until-Sync behavior a real
+// PostgreSQL error would cause. The rejected SQL never leaves SAG.
+priv fn reject_query(client: std.os.Fd, db: std.os.Fd, mut back: Input, simple: bool, reason: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let bad = if simple { message('Q', ")\0") } else { message('P', "\0)\0\0\0") }
+    if !simple { bad.push_bytes(message('H', "").view_of()) }
+    send(db, bad, deadline)?
+    let reported = false
+    loop {
+        let reply = frame(mut back, db, false, 65536, deadline)?
+        let kind = reply.view_of()[0]
+        if kind == 'N' || kind == 'S' {
+            send(client, reply, deadline)?
+        } else if kind == 'E' && !reported {
+            send(client, denied(false, reason), deadline)?
+            if !simple { return }
+            reported = true
+        } else if kind == 'Z' && reported {
+            send(client, reply, deadline)?
+            return
+        } else {
+            fail invalid("unexpected backend response to denial")
+        }
+    }
+}
+
+// Flush each extended command and drain its response before reading the next
+// one. This preserves response order even when the driver pipelines a batch.
+// Reports the command tag, or the error PostgreSQL gave.
+priv fn relay(client: std.os.Fd, db: std.os.Fd, mut back: Input, mut packet: std.bytes.Bytes, deadline: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let tag = packet.view_of()[0]
+    let ready = tag == 'Q' || tag == 'S'
+    if !ready { packet.push_bytes(message('H', "").view_of()) }
+    send(db, packet, deadline)?
+    let result = Reply { ok: true, note: "" }
+    loop {
+        let response = frame(mut back, db, false, 8 * 1024 * 1024, deadline)?
+        let kind = response.view_of()[0]
+        if kind == 'G' || kind == 'H' || kind == 'W' { fail invalid("COPY unsupported") }
+        match kind {
+            'C' => result.note = cstring(response.view_of(), 5) ?? "?"
+            'I' => result.note = "empty query"
+            's' => result.note = "row limit reached, more rows pending"
+            'E' => {
+                result.ok = false
+                result.note = error_note(response.view_of())
+            }
+            _ => ()
+        }
+        send(client, response, deadline)?
+        if ready {
+            if kind == 'Z' { return result }
+        } else {
+            match kind {
+                'E' | '1' | '2' | '3' | 'T' | 'n' | 'C' | 's' | 'I' => return result
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn connect_backend(p: Policy) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    if !p.postgres_socket.is_empty() {
+        return try { std.os.unix_connect_nonblocking(p.postgres_socket)? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "PostgreSQL socket unavailable (errno $code)")
+        }
+    }
+    let db = std.sys.Net.connect(std.sys.SocketAddr.localhost(p.postgres_port), .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+    errdefer { std.sys.Net.close(move db) ?? () }
+    std.sys.Net.set_nonblocking(db, true)?
+    move db
+}
+
+priv fn elapsed(start: u64) -> str needs { std.sys.Clock } {
+    let tenths = (std.sys.Clock.now() - start) / 100_000
+    "${tenths / 10}.${tenths % 10} ms"
+}
+
+priv fn session(client: std.os.Fd, p: Policy, mut audit: Audit)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let front = Input { bytes: std.bytes.Bytes.new() }
+    let back = Input { bytes: std.bytes.Bytes.new() }
+    let auth_deadline = std.sys.Clock.now() + 10_000_000_000
+    if !startup(client, mut front, p, auth_deadline)? {
+        let reason = "wrong user, database or connection option"
+        record(mut audit, .Refused, "connection: $reason", "", "")?
+        send(client, denied(true, reason), auth_deadline)?
+        return
+    }
+    let db = try { connect_backend(p)? } catch {
+        err => {
+            send(client, message('E', "SFATAL\0VFATAL\0C08001\0MSAG cannot connect to PostgreSQL\0\0"), auth_deadline) ?? ()
+            fail err.with_path("PostgreSQL connection failed (${err.kind.message()})")
+        }
+    }
+    defer { std.sys.Net.close(move db) ?? () }
+    send(db, upstream_startup(p), auth_deadline)?
+    if authenticate(client, db, mut front, mut back, p, auth_deadline)? is .Some(reason) {
+        record(mut audit, .Refused, "connection: $reason", "", "")?
+        return
+    }
+    try { serve(client, db, mut front, mut back, p, mut audit)? } catch {
+        err => {
+            record_rollback(mut audit, "the connection ended before they were committed")?
+            fail err
+        }
+    }
+    record_rollback(mut audit, "the connection ended before they were committed")?
+}
+
+priv fn serve(client: std.os.Fd, db: std.os.Fd, mut front: Input, mut back: Input, p: Policy, mut audit: Audit)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let syncing = false
+    let named_parses: u64 = 0
+    let named_bytes: u64 = 0
+    let prepared: Vec<Prepared> = []
+    let portals: Vec<Portal> = []
+    loop {
+        let packet = frame(mut front, client, false, 1024 * 1024, std.sys.Clock.now() + 60_000_000_000)?
+        let tag = packet.view_of()[0]
+        if tag == 'X' {
+            send(db, message('X', ""), std.sys.Clock.now() + 500_000_000) ?? ()
+            return
+        }
+        if syncing && tag != 'S' { continue }
+        let start = std.sys.Clock.now()
+        let deadline = start + 30_000_000_000
+        let sql = ""
+        let values = ""
+        let parse: Option<Prepared> = .None
+        let bind: Option<Portal> = .None
+        match tag {
+            'Q' | 'P' => {
+                sql = sql_text(packet.view_of())
+                let reason = try {
+                    approve(p, packet.view_of())?
+                    ""
+                } catch { Refused { reason } => reason }
+                if !reason.is_empty() {
+                    record(mut audit, .Blocked, reason, sql, "")?
+                    reject_query(client, db, mut back, tag == 'Q', reason, deadline)?
+                    record_rollback(mut audit, "a later statement in the batch was blocked")?
+                    syncing = tag == 'P'
+                    continue
+                }
+                if tag == 'P' { parse = parsed(packet.view_of()) }
+                // Named statements live on the backend beyond Sync. Bound
+                // churn even for a client which never closes its statements.
+                if tag == 'P' && packet.view_of()[5] != 0 {
+                    named_parses += 1
+                    named_bytes += packet.len()
+                    if named_parses > 1024 || named_bytes > 16 * 1024 * 1024 {
+                        let _ = refuse(client, "too many prepared statements, reconnect", deadline)?
+                        return
+                    }
+                }
+            }
+            'B' => {
+                bind = bound(packet.view_of(), prepared)
+                if bind is .Some(portal) {
+                    sql = portal.sql.clone()
+                    values = portal.values.clone()
+                } else {
+                    record(mut audit, .Blocked, "malformed Bind message", "", "")?
+                    let _ = refuse(client, "malformed message", deadline)?
+                    return
+                }
+            }
+            'E' => {
+                let name = cstring(packet.view_of(), 5) ?? ""
+                sql = "(unknown portal)"
+                for portal in portals {
+                    if portal.name == name {
+                        sql = portal.sql.clone()
+                        values = portal.values.clone()
+                    }
+                }
+            }
+            'H' => continue
+            'D' | 'C' | 'S' => ()
+            _ => {
+                record(mut audit, .Blocked, "unsupported protocol message", "", "")?
+                let _ = refuse(client, "unsupported protocol message", deadline)?
+                return
+            }
+        }
+        let closing: Option<str> = .None
+        if tag == 'C' { closing = cstring(packet.view_of(), 6) }
+        let closes_statement = tag == 'C' && packet.len() > 5 && packet.view_of()[5] == 'S'
+
+        // PostgreSQL has the message now. Without an answer nobody knows
+        // whether it ran.
+        let reply = try { relay(client, db, mut back, mut packet, deadline)? } catch {
+            err => {
+                if tag == 'Q' || tag == 'E' {
+                    record(mut audit, .Unknown, "sent to PostgreSQL, but the answer was lost", sql, values)?
+                } else if tag == 'S' && audit.open_from != 0 {
+                    record(mut audit, .Unknown, "commit of changes since ${audit.session}.${audit.open_from}: the answer was lost", "", "")?
+                    audit.open_from = 0
+                }
+                fail err
+            }
+        }
+        if !reply.ok {
+            record(mut audit, .Failed, reply.note, sql, values)?
+            record_rollback(mut audit, "a later step in the batch failed")?
+            syncing = tag != 'Q' && tag != 'S'
+        }
+        if tag == 'S' {
+            syncing = false
+            audit.open_from = 0
+        }
+        // Portals end with their transaction.
+        if tag == 'S' || tag == 'Q' { portals.clear() }
+        if !reply.ok { continue }
+
+        if tag == 'Q' || tag == 'E' {
+            record(mut audit, .Executed, "${reply.note}, ${elapsed(start)}", sql, values)?
+            if tag == 'Q' {
+                audit.open_from = 0
+            } else if !reply.note.starts_with("SELECT") && !reply.note.starts_with("SHOW") && reply.note != "empty query" {
+                if audit.open_from == 0 { audit.open_from = audit.entry }
+                audit.open_to = audit.entry
+            }
+        }
+        if parse is .Some(statement) {
+            prepared.retain { old => old.name != statement.name }
+            prepared.push(statement.clone())
+        }
+        if bind is .Some(portal) {
+            portals.retain { old => old.name != portal.name }
+            portals.push(portal.clone())
+            if portals.len() > 64 {
+                let _ = refuse(client, "too many open portals", deadline)?
+                return
+            }
+        }
+        if closing is .Some(name) {
+            if closes_statement { prepared.retain { old => old.name != name } } else { portals.retain { old => old.name != name } }
+        }
+    }
+}

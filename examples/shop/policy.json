@@ -1,0 +1,14 @@
+{
+  "listen_port": 6433,
+  "postgres_port": 55433,
+  "database": "shop",
+  "user": "sag_agent",
+  "tables": [
+    { "name": "public.products", "select": ["*"], "update": ["*", "!id", "!price_cents"] },
+    { "name": "public.customers", "select": ["*", "!password_hash"], "update": ["notes"] },
+    { "name": "public.orders", "select": ["*"], "insert": ["customer_id", "product_id", "quantity"], "update": ["status"] }
+  ],
+  "reads": [
+    "SELECT o.id, c.name, p.name AS product FROM public.orders o JOIN public.customers c ON c.id = o.customer_id JOIN public.products p ON p.id = o.product_id"
+  ]
+}

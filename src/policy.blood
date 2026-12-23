@@ -1,0 +1,110 @@
+namespace sag
+
+@derive(std.Json)
+priv struct Policy {
+    listen_port: u16
+    // Set exactly one of these two.
+    postgres_port: u16 = 0
+    postgres_socket: str = ""
+    database: str
+    user: str
+    reads: Vec<str> = []
+    writes: Vec<str> = []
+    tables: Vec<TableRule> = []
+}
+
+// Decides whether PostgreSQL runs the whole session in read-only mode.
+priv fn read_only(p: Policy) -> bool {
+    p.writes.is_empty() && !rules_write(p.tables)
+}
+
+priv fn invalid(message: str) -> std.sys.IoError {
+    std.sys.io_of(std.os.EINVAL, message)
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') { return false }
+    }
+    true
+}
+
+// Policy files are trusted code. These checks catch configuration mistakes.
+priv fn validate(p: Policy) fails { std.sys.IoError } {
+    if p.postgres_socket.is_empty() {
+        if p.postgres_port == 0 || p.postgres_port == p.listen_port { fail invalid("set postgres_socket, or a postgres_port other than listen_port") }
+    } else if p.postgres_port != 0 || !p.postgres_socket.starts_with("/") || p.postgres_socket.contains("\0") {
+        fail invalid("set either postgres_socket, as an absolute path, or postgres_port")
+    }
+    if !valid_name(p.user) || !valid_name(p.database) || p.user == "postgres" {
+        fail invalid("invalid SAG database or role")
+    }
+    for sql in p.reads {
+        if (!sql.starts_with("SELECT ") && sql != "SHOW TRANSACTION ISOLATION LEVEL") || sql.contains(";") || sql.contains("\0") {
+            fail invalid("invalid read template")
+        }
+    }
+    for sql in p.writes {
+        if !(sql.starts_with("INSERT INTO ") || sql.starts_with("UPDATE ") || sql.starts_with("DELETE FROM ")) ||
+            sql.contains(";") || sql.contains("\0") {
+            fail invalid("expected explicit INSERT, UPDATE or DELETE template without semicolons")
+        }
+    }
+    validate_rules(p.tables)?
+}
+
+priv fn permits(p: Policy, sql: str) -> bool {
+    // pgJDBC sends an empty query to check the connection.
+    sql.is_empty() || p.reads.contains(sql) || p.writes.contains(sql)
+}
+
+// Exact templates match the entire string. Anything else must parse and
+// satisfy a table rule.
+priv fn authorize(p: Policy, sql: str) fails { Refused } {
+    if permits(p, sql) { return }
+    if p.tables.is_empty() { fail Refused { reason: "this SQL is not in the policy" } }
+    evaluate(p.tables, parse(sql)?)?
+}
+
+priv fn upstream_startup(p: Policy) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.new()
+    packet.push_u32_be(0)
+    packet.push_u32_be(196608)
+    packet.push_str("user\0${p.user}\0database\0${p.database}\0client_encoding\0UTF8\0application_name\0sag\0")
+    packet.push_str("options\0-c search_path=pg_catalog -c standard_conforming_strings=on -c DateStyle=ISO")
+    packet.push_str(" -c statement_timeout=15000 -c idle_in_transaction_session_timeout=30000")
+    if read_only(p) { packet.push_str(" -c default_transaction_read_only=on") }
+    packet.push_str("\0\0")
+    packet.put_u32_be(0, packet.len().to_u32())
+    packet
+}
+
+// Never forward client-supplied startup settings to PostgreSQL.
+priv fn identity(p: Policy, body: [u8]) -> bool {
+    let fields = std.bytes.to_str(body) ?? return false
+    let parts = fields.split("\0")
+    let user = false
+    let db = false
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let key = parts[i]
+        let value = parts[i+1]
+        if key.is_empty() { return i + 2 == parts.len() && value.is_empty() && user && db }
+        match key {
+            "user" => {
+                if user || value != p.user { return false }
+                user = true
+            }
+            "database" => {
+                if db || value != p.database { return false }
+                db = true
+            }
+            "client_encoding" => if value != "UTF8" && value != "UTF-8" { return false }
+            "application_name" | "DateStyle" | "TimeZone" | "extra_float_digits" => ()
+            _ => return false
+        }
+        i += 2
+    }
+    false
+}

@@ -1,0 +1,23 @@
+namespace sag
+
+priv fn accepts(p: Policy, packet: std.bytes.Bytes) -> bool {
+    try {
+        approve(p, packet.view_of())?
+        true
+    } catch { Refused { .. } => false }
+}
+
+// Driver APIs can't express malformed wire messages.
+test "authorization covers the entire packet and distinguishes statement names from SQL" {
+    let policy = Policy {
+        user: "agent", database: "demo", postgres_socket: "/run/pg", postgres_port: 0,
+        listen_port: 6432, reads: ["SELECT 1"], writes: [],
+    }
+    assert accepts(policy, message('Q', "SELECT 1\0"))
+    assert !accepts(policy, message('Q', "SELECT 1\0extra\0"))
+    assert !accepts(policy, message('P', "SELECT 1\0DELETE FROM items\0\0\0"))
+    assert !accepts(policy, message('P', "\0SELECT 1\0\0"))
+    assert !accepts(policy, message('P', "\0SELECT 1\0\0\0extra"))
+    assert !identity(policy, "user\0agent\0database\0demo\0user\0agent\0\0")
+    assert !identity(policy, "user\0agent\0database\0demo\0\0options\0extra\0\0")
+}

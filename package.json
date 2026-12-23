@@ -1,0 +1,10 @@
+{
+  "name": "sag",
+  "private": true,
+  "scripts": {
+    "test": "blood build sag.main -o .blood/sag && node --test tests/sag.test.mjs"
+  },
+  "devDependencies": {
+    "pg": "8.23.1"
+  }
+}

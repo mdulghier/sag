@@ -1,0 +1,106 @@
+namespace sag
+
+// What one table allows. A column list is either names, or "*" for every
+// column followed by "!name" exceptions. Tables without a rule are blocked.
+@derive(std.Json)
+priv struct TableRule {
+    name: str
+    select: Vec<str> = []
+    insert: Vec<str> = []
+    update: Vec<str> = []
+    delete: bool = false
+}
+
+priv fn rule_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 { return false }
+    for i in 0..name.len() {
+        if !name_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn validate_rules(rules: Vec<TableRule>) fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    for rule in rules {
+        let parts = rule.name.split(".")
+        if parts.len() != 2 || !rule_name(parts[0]) || !rule_name(parts[1]) {
+            fail invalid("table rules need a schema.table name")
+        }
+        if seen.contains(rule.name) { fail invalid("two rules for table ${rule.name}") }
+        seen.push(rule.name.clone())
+        for columns in [rule.select.clone(), rule.insert.clone(), rule.update.clone()] {
+            for i in 0..columns.len() {
+                let column = columns[i].clone()
+                if column == "*" {
+                    if i != 0 { fail invalid("put * first in the column list of ${rule.name}") }
+                } else if column.starts_with("!") {
+                    if columns[0] != "*" || !rule_name(column[1..column.len()]) {
+                        fail invalid("use !column only after * in ${rule.name}")
+                    }
+                } else if columns[0] == "*" || !rule_name(column) {
+                    fail invalid("invalid column list for ${rule.name}")
+                }
+            }
+        }
+    }
+}
+
+priv fn rules_write(rules: Vec<TableRule>) -> bool {
+    for rule in rules {
+        if !rule.insert.is_empty() || !rule.update.is_empty() || rule.delete { return true }
+    }
+    false
+}
+
+priv fn allows(columns: Vec<str>, name: str) -> bool {
+    columns.contains(name) || (columns.contains("*") && !columns.contains("!$name"))
+}
+
+priv fn evaluate(rules: Vec<TableRule>, s: Statement) fails { Refused } {
+    let full = "${s.schema}.${s.table}"
+    let at = rules.find_index { rule => rule.name == full } ?? {
+        fail Refused { reason: "table $full is not in the policy" }
+    }
+    let rule = rules[at]
+    let permitted = match s.action {
+        "SELECT" => !rule.select.is_empty()
+        "INSERT" => !rule.insert.is_empty()
+        "UPDATE" => !rule.update.is_empty()
+        _ => rule.delete
+    }
+    if !permitted { fail Refused { reason: "${s.action} on $full is not allowed" } }
+    for column in s.writes {
+        let ok = if s.action == "INSERT" { allows(rule.insert, column) } else { allows(rule.update, column) }
+        if !ok { fail Refused { reason: "${s.action} of $full.$column is not allowed" } }
+    }
+    if s.reads_all && !(rule.select.len() == 1 && rule.select[0] == "*") {
+        fail Refused { reason: "reading all columns of $full is not allowed, name the columns" }
+    }
+    // Includes WHERE and RETURNING: a filter on a hidden column reveals it.
+    for column in s.reads {
+        // The table's own name as a column means the whole row.
+        if column == s.table || !allows(rule.select, column) {
+            fail Refused { reason: "reading $full.$column is not allowed" }
+        }
+    }
+}
+
+// Every table and column a rule names must exist. A typo in "!price" would
+// otherwise leave the price open.
+priv fn schema_guard(rules: Vec<TableRule>) -> str {
+    let guard = "SELECT 1 WHERE true"
+    for rule in rules {
+        let parts = rule.name.split(".")
+        let id = "pg_catalog.to_regclass('\"${parts[0]}\".\"${parts[1]}\"')"
+        guard.push(" AND $id IS NOT NULL")
+        for columns in [rule.select.clone(), rule.insert.clone(), rule.update.clone()] {
+            for column in columns {
+                if column == "*" { continue }
+                let plain = column.replace("!", "")
+                guard.push(" AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = $id")
+                guard.push(" AND attname = '$plain' AND attnum > 0 AND NOT attisdropped)")
+            }
+        }
+    }
+    guard
+}

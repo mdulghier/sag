@@ -1,0 +1,199 @@
+namespace sag
+
+// One entry per decision or execution, printed to stdout in a single write.
+// The process stdout is the audit log, so a failed write ends the session.
+
+@derive(Copy, Eq)
+priv enum Outcome { Executed, Failed, Blocked, Refused, RolledBack, Unknown }
+
+@derive(Copy)
+priv struct Audit {
+    session: u64
+    color: bool
+    entry: u64 = 0
+    // First and last entry whose changes the next Sync still has to commit.
+    open_from: u64 = 0
+    open_to: u64 = 0
+}
+
+// A statement the client prepared, and one it bound to values.
+priv struct Prepared { name: str, sql: str, types: Vec<u32> }
+priv struct Portal { name: str, sql: str, values: str }
+
+priv struct Reply { ok: bool, note: str }
+
+priv const VALUE_LIMIT: u64 = 1024
+
+// SQL and values come from the client. Escape anything that could move the
+// cursor, recolor the terminal or reorder the text.
+priv fn push_visible(mut out: str, text: str, newlines: bool) {
+    for c in text.chars() {
+        let hidden = c < 32 || (c >= 127 && c < 160) || (c >= 0x200B && c <= 0x200F) ||
+            (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
+        if c == '\n' {
+            if newlines { out.push("\n              │ ") } else { out.push("\\n") }
+        } else if hidden {
+            let hex = std.bytes.Bytes.new()
+            hex.push_hex(c.to_u64(), if c > 0xFF { 4 } else { 2 }, .Lower)
+            out.push("<")
+            out.push(hex.to_str() ?? "?")
+            out.push(">")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+}
+
+priv fn paint(a: Audit, code: str, text: str) -> str {
+    if a.color { "\x1b[${code}m$text\x1b[0m" } else { text.clone() }
+}
+
+priv fn format_entry(a: Audit, clock: str, outcome: Outcome, note: str, sql: str, values: str) -> str {
+    let label = match outcome {
+        .Executed => paint(a, "1;32", "EXECUTED   ")
+        .Failed => paint(a, "1;33", "FAILED     ")
+        .Blocked => paint(a, "1;31", "BLOCKED    ")
+        .Refused => paint(a, "1;31", "REFUSED    ")
+        .RolledBack => paint(a, "1;33", "ROLLED BACK")
+        .Unknown => paint(a, "1;35", "UNKNOWN    ")
+    }
+    let id = "${a.session}.${a.entry}"
+    while id.len() < 6 { id.push(" ") }
+    let out = "${paint(a, "2", clock)}  $label  ${paint(a, "2", id)}  "
+    push_visible(mut out, note, false)
+    if !sql.is_empty() {
+        out.push("\n              │ ")
+        push_visible(mut out, sql, true)
+    }
+    if !values.is_empty() {
+        out.push("\n              │ ")
+        out.push(paint(a, "36", values))
+    }
+    out.push("\n")
+    out
+}
+
+priv fn record(mut a: Audit, outcome: Outcome, note: str, sql: str, values: str)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    a.entry += 1
+    let now = std.sys.Clock.wall()
+    let local = std.time.local(now) ?? std.time.utc(now)
+    let clock = std.time.format_civil(local, "%H:%M:%S")
+    std.sys.Stdio.write_out(format_entry(a, clock, outcome, note, sql, values))?
+}
+
+// Extended-protocol changes only commit at Sync. Say so when they don't.
+priv fn record_rollback(mut a: Audit, why: str) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if a.open_from == 0 { return }
+    let range = "${a.session}.${a.open_from}"
+    if a.open_to != a.open_from { range.push(" to ${a.session}.${a.open_to}") }
+    a.open_from = 0
+    record(mut a, .RolledBack, "changes made by $range were undone, $why", "", "")?
+}
+
+priv fn cstring(packet: [u8], start: u64) -> Option<str> {
+    if start >= packet.len() { return .None }
+    let end = std.bytes.find_byte(packet, start, packet.len(), 0)
+    if end == packet.len() { return .None }
+    let text = std.bytes.to_str(packet[start..end]) ?? return .None
+    .Some(text)
+}
+
+// SQLSTATE and message of an ErrorResponse.
+priv fn error_note(packet: [u8]) -> str {
+    let code = ""
+    let text = ""
+    let at: u64 = 5
+    while at < packet.len() && packet[at] != 0 {
+        let .Some(field) = cstring(packet, at + 1) else { break }
+        let kind = packet[at]
+        at += field.len() + 2
+        if kind == 'C' { code = field.clone() }
+        if kind == 'M' { text = field.clone() }
+    }
+    "$code $text"
+}
+
+priv fn push_value(mut out: str, value: [u8], binary: bool, kind: u32) {
+    let size = value.len()
+    if binary {
+        // int2, int4 and int8. Other binary values are shown as hex.
+        if kind == 21 && size == 2 { return out.push("${std.bytes.load_i16_be(value, 0)}") }
+        if kind == 23 && size == 4 { return out.push("${std.bytes.load_i32_be(value, 0)}") }
+        if kind == 20 && size == 8 { return out.push("${std.bytes.load_i64_be(value, 0)}") }
+        let hex = std.bytes.Bytes.new()
+        for i in 0..std.num.min(size, VALUE_LIMIT) { hex.push_hex(value[i].to_u64(), 2, .Lower) }
+        out.push("binary ")
+        out.push(hex.to_str() ?? "?")
+        if size > VALUE_LIMIT { out.push("... ($size bytes)") }
+        return
+    }
+    let text = std.bytes.to_str(value) ?? {
+        out.push("invalid UTF-8 ($size bytes)")
+        return
+    }
+    let cut = text.floor_char_boundary(std.num.min(size, VALUE_LIMIT))
+    out.push("'")
+    push_visible(mut out, text[0..cut], false)
+    out.push("'")
+    if cut < size { out.push("... ($size bytes)") }
+}
+
+// Decodes a Bind message. None means it is malformed and must not be relayed.
+priv fn bound(packet: [u8], prepared: Vec<Prepared>) -> Option<Portal> {
+    let .Some(portal) = cstring(packet, 5) else { return .None }
+    let at = 5 + portal.len() + 1
+    let .Some(name) = cstring(packet, at) else { return .None }
+    at += name.len() + 1
+    if at + 2 > packet.len() { return .None }
+    let formats = std.bytes.load_u16_be(packet, at).to_u64()
+    let format_at = at + 2
+    at = format_at + formats * 2
+    if at + 2 > packet.len() { return .None }
+    let count = std.bytes.load_u16_be(packet, at).to_u64()
+    at += 2
+    if formats > 1 && formats != count { return .None }
+
+    let sql = "(unknown statement)"
+    let types: Vec<u32> = []
+    for p in prepared {
+        if p.name == name {
+            sql = p.sql.clone()
+            types = p.types.clone()
+        }
+    }
+    let values = ""
+    for i in 0..count {
+        if at + 4 > packet.len() { return .None }
+        let len = std.bytes.load_u32_be(packet, at).to_u64()
+        at += 4
+        if i > 0 { values.push("  ") }
+        values.push("$$${i + 1} = ")
+        if len == 0xFFFFFFFF {
+            values.push("NULL")
+            continue
+        }
+        if at + len > packet.len() { return .None }
+        let binary = false
+        if formats == 1 { binary = std.bytes.load_u16_be(packet, format_at) != 0 }
+        if formats > 1 { binary = std.bytes.load_u16_be(packet, format_at + i * 2) != 0 }
+        push_value(mut values, packet[at..at + len], binary, if i < types.len() { types[i] } else { 0 })
+        at += len
+    }
+    .Some(Portal { name: portal, sql, values })
+}
+
+// Decodes a Parse message that authorization already checked.
+priv fn parsed(packet: [u8]) -> Option<Prepared> {
+    let .Some(name) = cstring(packet, 5) else { return .None }
+    let start = 5 + name.len() + 1
+    let .Some(sql) = cstring(packet, start) else { return .None }
+    let at = start + sql.len() + 1
+    if at + 2 > packet.len() { return .None }
+    let types: Vec<u32> = []
+    for i in 0..std.bytes.load_u16_be(packet, at).to_u64() {
+        if at + 6 + i * 4 > packet.len() { return .None }
+        types.push(std.bytes.load_u32_be(packet, at + 2 + i * 4))
+    }
+    .Some(Prepared { name, sql, types })
+}

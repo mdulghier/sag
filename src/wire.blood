@@ -1,0 +1,84 @@
+namespace sag
+
+// Both sockets are nonblocking. Put an absolute deadline on the whole
+// operation, including partial frames and slow clients reading a result.
+priv fn wait_for(fd: std.os.Fd, interest: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(interest))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail invalid("SAG deadline exceeded") }
+        if std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? > 0 { return }
+    }
+}
+
+priv fn send(fd: std.os.Fd, packet: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let offset: u64 = 0
+    while offset < packet.len() {
+        if std.sys.Clock.now() >= deadline { fail invalid("SAG send timeout") }
+        let count = try { std.sys.Net.send_from(fd, packet, offset)? } catch {
+            err => {
+                if err.kind != .WouldBlock { fail err }
+                wait_for(fd, .Writable, deadline)?
+                continue
+            }
+        }
+        if count == 0 { fail invalid("closed socket") }
+        offset += count
+    }
+}
+
+priv struct Input {
+    bytes: std.bytes.Bytes
+    start: u64 = 0
+}
+
+priv fn fill(mut rx: Input, fd: std.os.Fd, target: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    while rx.bytes.len() - rx.start < target {
+        if std.sys.Clock.now() >= deadline { fail invalid("SAG receive timeout") }
+        if rx.start > 0 {
+            rx.bytes.consume(rx.start)
+            rx.start = 0
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut rx.bytes, 16384)? } catch {
+            err => {
+                if err.kind != .WouldBlock { fail err }
+                wait_for(fd, .Readable, deadline)?
+                continue
+            }
+        }
+        if n == 0 { fail invalid("closed socket") }
+    }
+}
+
+priv fn frame(mut rx: Input, fd: std.os.Fd, startup: bool, limit: u64, deadline: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Clock.now() >= deadline { fail invalid("SAG receive timeout") }
+    let tag: u64 = if startup { 0 } else { 1 }
+    fill(mut rx, fd, tag + 4, deadline)?
+    let len = std.bytes.load_u32_be(rx.bytes.view_of(), rx.start + tag).to_u64()
+    if len < 4 || len > limit { fail invalid("invalid PostgreSQL message length") }
+    fill(mut rx, fd, tag + len, deadline)?
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(rx.bytes.view_of()[rx.start..rx.start + tag + len])
+    rx.start += tag + len
+    packet
+}
+
+priv fn message(tag: u8, payload: str) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.new()
+    packet.push_byte(tag)
+    packet.push_u32_be((payload.len() + 4).to_u32())
+    packet.push_str(payload)
+    packet
+}
+
+priv fn denied(fatal: bool, reason: str) -> std.bytes.Bytes {
+    let severity = if fatal { "FATAL" } else { "ERROR" }
+    message('E', "S$severity\0V$severity\0C42501\0MSAG policy denied: $reason\0\0")
+}

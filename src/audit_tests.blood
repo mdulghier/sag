@@ -1,0 +1,21 @@
+namespace sag
+
+test "audit text cannot control the terminal or forge an entry" {
+    let out = format_entry(Audit { session: 1, color: false, entry: 2 }, "12:00:00", .Blocked, "no\nEXECUTED",
+        "SELECT '\x1b[2J'\n12:00:01  EXECUTED\r", "")
+    assert out == "12:00:00  BLOCKED      1.2     no\\nEXECUTED\n              │ SELECT '<1b>[2J'\n              │ 12:00:01  EXECUTED<0d>\n"
+}
+
+test "bind values are decoded and malformed messages are rejected" {
+    let prepared: Vec<Prepared> = [Prepared { name: "s", sql: "UPDATE", types: [25, 23, 25] }]
+    let body = "\0s\0\0\x03\0\0\0\x01\0\0\0\x03\0\0\0\x02it\0\0\0\x04\0\0\0\x07"
+    let whole = message('B', "$body\0\0\0\0\0\0")
+    if bound(whole.view_of(), prepared) is .Some(portal) {
+        assert portal.sql == "UPDATE"
+        assert portal.values == "$$1 = 'it'  $$2 = 7  $$3 = ''"
+    } else {
+        assert false
+    }
+    assert bound(message('B', body).view_of(), prepared).is_none()
+    assert bound(message('B', "\0s").view_of(), prepared).is_none()
+}

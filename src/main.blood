@@ -1,0 +1,51 @@
+namespace sag
+
+priv const CAPACITY: u64 = 8
+
+priv fn worker(listener: std.os.Fd, p: Policy, active: std.sync.Atomic<u64>, sessions: std.sync.Atomic<u64>, color: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    while true {
+        let client = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+            err => {
+                std.sys.Stdio.write_err_bytes_no_sigpipe("SAG accept failed (${err.kind.message()}), retrying\n") ?? ()
+                std.sys.Clock.sleep(std.time.seconds(1))
+                continue
+            }
+        }
+        defer { std.sys.Net.close(move client) ?? () }
+        try {
+            if active.fetch_add(1, .Relaxed) >= CAPACITY {
+                // A slow overflow handshake must not reserve a freed slot.
+                let _ = active.fetch_sub(1, .Relaxed)
+                busy(client, p)?
+            } else {
+                defer { let _ = active.fetch_sub(1, .Relaxed) }
+                let audit = Audit { session: sessions.fetch_add(1, .Relaxed) + 1, color }
+                session(client, p, mut audit)?
+            }
+        } catch {
+            err => std.sys.Stdio.write_err_bytes_no_sigpipe("SAG session closed: ${err.with_path(err.kind.message()).path}\n") ?? ()
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let args = std.os.args()
+    if args.len() != 1 { fail invalid("usage: .blood/sag policy.json") }
+    let p = std.json.decode<Policy>(std.sys.Fs.read_text(args[0])?)?
+    validate(p)?
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(p.listen_port), std.sys.ListenOptions {})? } catch {
+        err => fail err.with_path("cannot listen on port ${p.listen_port}, is it already in use?")
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("SAG listening on 127.0.0.1:$port\n")?
+    provide { std.tasks.PoolTasks, std.os.Libc } {
+        // One extra acceptor can return 53300 while all sessions are busy.
+        let active = std.sync.Atomic.new(0u64)
+        let sessions = std.sync.Atomic.new(0u64)
+        let color = std.sys.Stdio.is_tty(1) && std.sys.Env.var("NO_COLOR").is_none()
+        std.tasks.parallel_for(CAPACITY + 1) { _ => worker(listener, p, active, sessions, color) }
+    }
+}

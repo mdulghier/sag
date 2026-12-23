@@ -1,0 +1,135 @@
+namespace sag
+
+priv fn shop() -> Policy {
+    Policy {
+        user: "agent", database: "shop", postgres_socket: "/run/pg", postgres_port: 0,
+        listen_port: 6432, reads: [], writes: [],
+        tables: [
+            TableRule { name: "public.products", select: ["*"], update: ["*", "!id", "!price"] }
+            TableRule { name: "public.customers", select: ["*", "!secret"], update: ["notes"] }
+            TableRule { name: "public.orders", select: ["id", "status"], insert: ["item", "quantity"], delete: true }
+        ],
+    }
+}
+
+// The reason SAG gives, or "" when the statement is allowed.
+priv fn verdict(sql: str) -> str {
+    try {
+        authorize(shop(), sql)?
+        ""
+    } catch { Refused { reason } => reason }
+}
+
+test "rules allow the listed tables and columns" {
+    for sql in [
+        "SELECT * FROM public.products"
+        "select id, name as title from public.products where price >= 10.5 order by name desc nulls last limit 5 offset $1;"
+        "SELECT count(*), lower(name) FROM \"public\".\"products\" WHERE id = ANY($1::int[]) GROUP BY lower(name)"
+        "SELECT name FROM public.products WHERE id NOT IN (1, 2) AND name NOT LIKE 'a''; DROP%' AND stock BETWEEN 1 AND 9"
+        "SELECT name FROM public.products WHERE stock IS NOT NULL OR (stock + -1) * 2 > 4"
+        "UPDATE public.products SET stock = stock - $1, name = DEFAULT WHERE id = $2 RETURNING *"
+        "SELECT name, notes FROM public.customers"
+        "UPDATE public.customers SET notes = $1 WHERE id = $2 RETURNING name"
+        "INSERT INTO public.orders (item, quantity) VALUES ($1, 2), ('x', DEFAULT) RETURNING id"
+        "DELETE FROM public.orders WHERE id = $1"
+    ] {
+        assert verdict(sql) == ""
+    }
+}
+
+test "rules name the blocked table or column" {
+    assert verdict("UPDATE public.products SET price = 1") == "UPDATE of public.products.price is not allowed"
+    assert verdict("UPDATE public.products SET stock = 1, \"price\" = 1") == "UPDATE of public.products.price is not allowed"
+    assert verdict("UPDATE public.products SET PRICE = 1") == "UPDATE of public.products.price is not allowed"
+    assert verdict("UPDATE public.customers SET name = 'x'") == "UPDATE of public.customers.name is not allowed"
+    assert verdict("INSERT INTO public.products (name) VALUES ('x')") == "INSERT on public.products is not allowed"
+    assert verdict("INSERT INTO public.orders (item, status) VALUES (1, 'paid')") == "INSERT of public.orders.status is not allowed"
+    assert verdict("DELETE FROM public.products") == "DELETE on public.products is not allowed"
+    assert verdict("SELECT id FROM public.payments") == "table public.payments is not in the policy"
+    assert verdict("DROP TABLE public.products") == "DROP statements are not allowed"
+}
+
+test "hidden columns stay hidden in every clause" {
+    for sql in [
+        "SELECT * FROM public.customers"
+        "SELECT secret FROM public.customers"
+        "SELECT \"secret\" FROM public.customers"
+        "SELECT lower(secret) FROM public.customers"
+        "SELECT customers FROM public.customers"
+        "SELECT name, ctid FROM public.customers"
+        "SELECT \"xmin\" FROM public.customers"
+        "SELECT customers.row_to_json FROM public.customers"
+        "SELECT name FROM public.customers WHERE secret LIKE 'a%'"
+        "SELECT name FROM public.customers WHERE id IN (1, secret)"
+        "SELECT name FROM public.customers ORDER BY secret"
+        "SELECT name FROM public.customers GROUP BY name, secret"
+        "SELECT name FROM public.customers LIMIT length(secret)"
+        "UPDATE public.customers SET notes = secret"
+        "UPDATE public.customers SET notes = 'x' WHERE secret = 'y'"
+        "UPDATE public.customers SET notes = 'x' RETURNING secret"
+        "UPDATE public.customers SET notes = 'x' RETURNING *"
+    ] {
+        assert verdict(sql) != ""
+    }
+}
+
+test "anything outside the understood subset is refused" {
+    let long = "a"
+    for _ in 0..63 { long.push("a") }
+    let deep = "SELECT "
+    for _ in 0..200 { deep.push("(") }
+    for sql in [
+        " "
+        "UPDATE products SET stock = 1"
+        "UPDATE ONLY public.products SET stock = 1"
+        "UPDATE public.products AS p SET stock = 1"
+        "UPDATE public.products SET (stock, price) = (1, 2)"
+        "UPDATE public.products SET stock = 1; DELETE FROM public.orders"
+        "UPDATE public.products SET stock = 1 -- WHERE id = 1"
+        "UPDATE public.products SET stock = 1 /* x */"
+        "UPDATE public.products SET stock = (SELECT 1)"
+        "UPDATE public.products SET stock = 1 FROM public.payments"
+        "UPDATE public.products SET stock = pg_sleep(10)"
+        "UPDATE public.products SET stock = public.evil(1)"
+        "UPDATE public.products SET stock = '1'::regclass"
+        "UPDATE public.products SET name = E'\\', price = 1 --'"
+        "UPDATE public.products SET name = $$$$x$$$$"
+        "UPDATE public.products SET name = U&\"price\""
+        "UPDATE public.products SET \"pri\"\"ce\" = 1"
+        "INSERT INTO public.orders VALUES (1, 2)"
+        "INSERT INTO public.orders (item) SELECT 1"
+        "INSERT INTO public.orders (item) VALUES (1) ON CONFLICT DO NOTHING"
+        "WITH d AS (DELETE FROM public.orders RETURNING id) SELECT id FROM d"
+        "SELECT id FROM public.products, public.payments"
+        "SELECT id FROM public.products JOIN public.payments ON true"
+        "SELECT id FROM public.products UNION SELECT id FROM public.payments"
+        "SELECT id INTO public.copy FROM public.products"
+        "SELECT id FROM public.products FOR UPDATE"
+        "SELECT id FROM public.products WHERE EXISTS (SELECT 1)"
+        "SELECT 'unterminated FROM public.products"
+        "SELECT 1"
+        "SET ROLE postgres"
+        "BEGIN"
+        "UPDATE public.products SET $long = 1"
+        deep.clone()
+    ] {
+        assert verdict(sql) != ""
+    }
+}
+
+priv fn rule_ok(rule: TableRule) -> bool {
+    try {
+        validate_rules([rule.clone()])?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "rule mistakes stop the gateway" {
+    assert rule_ok(TableRule { name: "public.t", update: ["*", "!a"] })
+    assert !rule_ok(TableRule { name: "t" })
+    assert !rule_ok(TableRule { name: "public.t'" })
+    assert !rule_ok(TableRule { name: "public.t", update: ["!a"] })
+    assert !rule_ok(TableRule { name: "public.t", update: ["a", "!b"] })
+    assert !rule_ok(TableRule { name: "public.t", update: ["*", "b"] })
+    assert !rule_ok(TableRule { name: "public.t", update: ["a' OR true"] })
+}

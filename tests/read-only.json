@@ -1,0 +1,17 @@
+{
+  "listen_port": 6432,
+  "postgres_port": 0,
+  "postgres_socket": "/run/postgresql/.s.PGSQL.5432",
+  "database": "sag_demo",
+  "user": "sag_agent",
+  "reads": [
+    "SHOW TRANSACTION ISOLATION LEVEL",
+    "SELECT 1",
+    "SELECT id, DATE '2026-01-31' AS day FROM public.items WHERE id = ANY($1)",
+    "SELECT current_user, current_setting('transaction_read_only') AS read_only",
+    "SELECT id, label FROM public.items ORDER BY id",
+    "SELECT label FROM public.items WHERE id = $1",
+    "SELECT id FROM public.items WHERE label = $1"
+  ],
+  "writes": []
+}

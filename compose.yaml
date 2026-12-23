@@ -1,0 +1,20 @@
+# The database for examples/shop. It lives in memory: `docker compose down`
+# removes it, and the next `up` starts from the original rows.
+name: sag-shop
+services:
+  postgres:
+    image: postgres:17-alpine
+    ports: ["127.0.0.1:55433:5432"]
+    environment:
+      POSTGRES_DB: shop
+      POSTGRES_PASSWORD: admin
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    tmpfs: [/var/lib/postgresql/data]
+    volumes:
+      - ./examples/shop/role.sql:/docker-entrypoint-initdb.d/1-role.sql:ro
+      - ./examples/shop/schema.sql:/docker-entrypoint-initdb.d/2-schema.sql:ro
+    healthcheck:
+      # Setup runs without TCP, so this only passes once the data is loaded.
+      test: pg_isready -h 127.0.0.1 -U postgres -d shop
+      interval: 1s
+      retries: 60

@@ -1,0 +1,383 @@
+namespace sag
+
+// Reads a deliberately small SQL subset: one SELECT, INSERT, UPDATE or DELETE
+// on one schema-qualified table. PostgreSQL accepts far more. Everything this
+// file does not fully understand is refused, so a gap here blocks a query
+// instead of letting it through.
+
+priv struct Refused { reason: str }
+
+@derive(Copy, Eq)
+priv enum Kind { Word, Quoted, Param, Number, Text, Op, End }
+
+priv struct Token { kind: Kind, text: str }
+
+// What a statement touches. Contains no decision about whether it may.
+priv struct Statement {
+    action: str = ""
+    schema: str = ""
+    table: str = ""
+    reads: Vec<str> = []
+    reads_all: bool = false
+    writes: Vec<str> = []
+}
+
+priv struct Parser {
+    tokens: Vec<Token>
+    at: u64 = 0
+    out: Statement
+}
+
+priv fn name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+priv fn operator_byte(c: u8) -> bool {
+    match c {
+        '+' | '-' | '*' | '/' | '<' | '>' | '=' | '~' | '!' | '@' | '#' | '%' | '^' | '&' | '|' | '`' | '?' => true
+        _ => false
+    }
+}
+
+// PostgreSQL silently shortens longer identifiers, which could turn an
+// unknown name into a protected one.
+priv fn check_length(name: str) fails { Refused } {
+    if name.is_empty() || name.len() > 63 { fail Refused { reason: "identifiers must have 1 to 63 characters" } }
+}
+
+priv fn lex(sql: str) -> Vec<Token> fails { Refused } {
+    let tokens: Vec<Token> = []
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let c = sql.byte(i)
+        let start = i
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+        } else if std.text.is_ascii_alpha(c) || c == '_' {
+            while i < n && name_byte(sql.byte(i)) { i += 1 }
+            // E'..', B'..' and similar prefixes change how the string is read.
+            if i < n && (sql.byte(i) == '\'' || sql.byte(i) == '"' || sql.byte(i) == '$') {
+                fail Refused { reason: "prefixed strings and $ in names are not supported" }
+            }
+            let word = std.text.ascii_lower_str(sql[start..i].clone())
+            check_length(word)?
+            tokens.push(Token { kind: .Word, text: word })
+        } else if c == '"' {
+            i += 1
+            while i < n && name_byte(sql.byte(i)) { i += 1 }
+            if i >= n || sql.byte(i) != '"' || (i + 1 < n && sql.byte(i + 1) == '"') {
+                fail Refused { reason: "quoted names may only contain letters, digits and _" }
+            }
+            let name: str = sql[start + 1..i].clone()
+            check_length(name)?
+            tokens.push(Token { kind: .Quoted, text: name })
+            i += 1
+        } else if c == '\'' {
+            i += 1
+            loop {
+                if i >= n { fail Refused { reason: "unterminated string" } }
+                if sql.byte(i) != '\'' {
+                    i += 1
+                } else if i + 1 < n && sql.byte(i + 1) == '\'' {
+                    i += 2
+                } else {
+                    break
+                }
+            }
+            i += 1
+            tokens.push(Token { kind: .Text, text: "" })
+        } else if c == '$' || std.text.is_ascii_digit(c) {
+            i += 1
+            while i < n && std.text.is_ascii_digit(sql.byte(i)) { i += 1 }
+            if c == '$' && i == start + 1 { fail Refused { reason: "dollar-quoted strings are not supported" } }
+            if c != '$' && i + 1 < n && sql.byte(i) == '.' && std.text.is_ascii_digit(sql.byte(i + 1)) {
+                i += 1
+                while i < n && std.text.is_ascii_digit(sql.byte(i)) { i += 1 }
+            }
+            if i < n && (name_byte(sql.byte(i)) || sql.byte(i) == '$') { fail Refused { reason: "unsupported number format" } }
+            tokens.push(Token { kind: if c == '$' { Kind.Param } else { Kind.Number }, text: sql[start..i].clone() })
+        } else if operator_byte(c) {
+            // Take the whole run, as PostgreSQL does. Comments also land here.
+            while i < n && operator_byte(sql.byte(i)) { i += 1 }
+            let run: str = sql[start..i].clone()
+            match run {
+                "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "+" | "-" | "*" | "/" | "%" | "||" | "->" | "->>" => ()
+                _ => fail Refused { reason: "unsupported operator or comment" }
+            }
+            tokens.push(Token { kind: .Op, text: run })
+        } else if c == ':' && i + 1 < n && sql.byte(i + 1) == ':' {
+            i += 2
+            tokens.push(Token { kind: .Op, text: "::" })
+        } else if c == '(' || c == ')' || c == ',' || c == '.' || c == ';' || c == '[' || c == ']' {
+            i += 1
+            tokens.push(Token { kind: .Op, text: sql[start..i].clone() })
+        } else {
+            fail Refused { reason: "unsupported character" }
+        }
+    }
+    tokens.push(Token { kind: .End, text: "" })
+    tokens
+}
+
+priv fn peek_word(p: Parser, word: str) -> bool {
+    p.tokens[p.at].kind == .Word && p.tokens[p.at].text == word
+}
+
+priv fn peek_op(p: Parser, op: str) -> bool {
+    p.tokens[p.at].kind == .Op && p.tokens[p.at].text == op
+}
+
+priv fn take_word(mut p: Parser, word: str) -> bool {
+    let found = peek_word(p, word)
+    if found { p.at += 1 }
+    found
+}
+
+priv fn take_op(mut p: Parser, op: str) -> bool {
+    let found = peek_op(p, op)
+    if found { p.at += 1 }
+    found
+}
+
+priv fn unsupported(p: Parser) -> Refused {
+    let token = p.tokens[p.at]
+    let near = match token.kind {
+        .End => "the end"
+        .Text => "a string"
+        _ => "'${token.text}'"
+    }
+    Refused { reason: "unsupported SQL near $near" }
+}
+
+priv fn need_word(mut p: Parser, word: str) fails { Refused } {
+    if !take_word(mut p, word) { fail unsupported(p) }
+}
+
+priv fn need_op(mut p: Parser, op: str) fails { Refused } {
+    if !take_op(mut p, op) { fail unsupported(p) }
+}
+
+priv fn name(mut p: Parser) -> str fails { Refused } {
+    let kind = p.tokens[p.at].kind
+    if kind != .Word && kind != .Quoted { fail unsupported(p) }
+    let text = p.tokens[p.at].text.clone()
+    p.at += 1
+    text
+}
+
+priv fn table(mut p: Parser) fails { Refused } {
+    let first = name(mut p)?
+    if !take_op(mut p, ".") { fail Refused { reason: "write table names as schema.table" } }
+    p.out.schema = first
+    p.out.table = name(mut p)?
+}
+
+// These resolve to PostgreSQL built-ins because SAG pins search_path to
+// pg_catalog. None of them can write or reach another table.
+priv fn known_function(word: str) -> bool {
+    match word {
+        "any" | "count" | "sum" | "avg" | "min" | "max" | "coalesce" | "nullif" | "greatest" | "least" => true
+        "lower" | "upper" | "length" | "concat" | "abs" | "round" | "ceil" | "floor" | "now" | "gen_random_uuid" => true
+        _ => false
+    }
+}
+
+priv fn known_type(word: str) -> bool {
+    match word {
+        "bool" | "boolean" | "smallint" | "int" | "integer" | "bigint" | "int2" | "int4" | "int8" => true
+        "numeric" | "real" | "text" | "varchar" | "uuid" | "json" | "jsonb" => true
+        "date" | "time" | "timestamp" | "timestamptz" | "interval" => true
+        _ => false
+    }
+}
+
+// "*" in a rule means the table's own columns, not PostgreSQL's hidden ones.
+priv fn column(mut p: Parser, name: str) fails { Refused } {
+    match name {
+        "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid" => fail Refused { reason: "system column $name is not allowed" }
+        _ => p.out.reads.push(name.clone())
+    }
+}
+
+priv fn operand(mut p: Parser, depth: u64) fails { Refused } {
+    if depth > 64 { fail Refused { reason: "expression is nested too deeply" } }
+    while take_word(mut p, "not") || take_op(mut p, "-") || take_op(mut p, "+") {}
+    let kind = p.tokens[p.at].kind
+    let text = p.tokens[p.at].text.clone()
+    match kind {
+        .Param | .Number | .Text => p.at += 1
+        .Quoted => {
+            p.at += 1
+            column(mut p, text)?
+        }
+        .Word => {
+            p.at += 1
+            if take_op(mut p, "(") {
+                if !known_function(text) { fail Refused { reason: "function $text() is not allowed" } }
+                if text == "count" && take_op(mut p, "*") {
+                    need_op(mut p, ")")?
+                } else if !take_op(mut p, ")") {
+                    expressions(mut p, depth + 1)?
+                    need_op(mut p, ")")?
+                }
+            } else {
+                match text {
+                    "true" | "false" | "null" | "current_timestamp" | "current_date" => ()
+                    "select" => fail Refused { reason: "subqueries are not supported" }
+                    _ => column(mut p, text)?
+                }
+            }
+        }
+        .Op => {
+            need_op(mut p, "(")?
+            expression(mut p, depth + 1)?
+            need_op(mut p, ")")?
+        }
+        .End => fail unsupported(p)
+    }
+    // table.column could also mean function(row), which would read every column.
+    if peek_op(p, ".") { fail Refused { reason: "write column names without a table prefix" } }
+    while take_op(mut p, "::") {
+        if p.tokens[p.at].kind != .Word || !known_type(p.tokens[p.at].text) { fail unsupported(p) }
+        p.at += 1
+        if take_op(mut p, "[") { need_op(mut p, "]")? }
+    }
+}
+
+priv fn take_binary(mut p: Parser) -> bool {
+    for op in ["=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "||", "->", "->>"] {
+        if take_op(mut p, op) { return true }
+    }
+    // BETWEEN a AND b reads as two operators. Only the names matter here.
+    for word in ["and", "or", "like", "ilike", "between"] {
+        if take_word(mut p, word) { return true }
+    }
+    false
+}
+
+// Precedence is irrelevant: this only collects the columns that are used.
+priv fn expression(mut p: Parser, depth: u64) fails { Refused } {
+    loop {
+        operand(mut p, depth)?
+        while take_word(mut p, "is") {
+            let _ = take_word(mut p, "not")
+            if !(take_word(mut p, "null") || take_word(mut p, "true") || take_word(mut p, "false")) { fail unsupported(p) }
+        }
+        let negated = take_word(mut p, "not")
+        if take_word(mut p, "in") {
+            need_op(mut p, "(")?
+            expressions(mut p, depth + 1)?
+            need_op(mut p, ")")?
+            if !take_binary(mut p) { return }
+        } else if negated {
+            if !(take_word(mut p, "like") || take_word(mut p, "ilike") || take_word(mut p, "between")) { fail unsupported(p) }
+        } else if !take_binary(mut p) {
+            return
+        }
+    }
+}
+
+priv fn expressions(mut p: Parser, depth: u64) fails { Refused } {
+    loop {
+        expression(mut p, depth)?
+        if !take_op(mut p, ",") { return }
+    }
+}
+
+priv fn output(mut p: Parser) fails { Refused } {
+    if take_op(mut p, "*") {
+        p.out.reads_all = true
+        return
+    }
+    loop {
+        expression(mut p, 0)?
+        if take_word(mut p, "as") { let _ = name(mut p)? }
+        if !take_op(mut p, ",") { return }
+    }
+}
+
+priv fn value(mut p: Parser) fails { Refused } {
+    if !take_word(mut p, "default") { expression(mut p, 0)? }
+}
+
+priv fn where_clause(mut p: Parser) fails { Refused } {
+    if take_word(mut p, "where") { expression(mut p, 0)? }
+}
+
+priv fn select_statement(mut p: Parser) fails { Refused } {
+    output(mut p)?
+    need_word(mut p, "from")?
+    table(mut p)?
+    where_clause(mut p)?
+    if take_word(mut p, "group") {
+        need_word(mut p, "by")?
+        expressions(mut p, 0)?
+    }
+    if take_word(mut p, "order") {
+        need_word(mut p, "by")?
+        loop {
+            expression(mut p, 0)?
+            if !take_word(mut p, "asc") { let _ = take_word(mut p, "desc") }
+            if take_word(mut p, "nulls") && !(take_word(mut p, "first") || take_word(mut p, "last")) { fail unsupported(p) }
+            if !take_op(mut p, ",") { break }
+        }
+    }
+    if take_word(mut p, "limit") { operand(mut p, 0)? }
+    if take_word(mut p, "offset") { operand(mut p, 0)? }
+}
+
+priv fn insert_statement(mut p: Parser) fails { Refused } {
+    need_word(mut p, "into")?
+    table(mut p)?
+    if !take_op(mut p, "(") { fail Refused { reason: "INSERT must list its columns" } }
+    loop {
+        p.out.writes.push(name(mut p)?)
+        if !take_op(mut p, ",") { break }
+    }
+    need_op(mut p, ")")?
+    need_word(mut p, "values")?
+    loop {
+        need_op(mut p, "(")?
+        loop {
+            value(mut p)?
+            if !take_op(mut p, ",") { break }
+        }
+        need_op(mut p, ")")?
+        if !take_op(mut p, ",") { break }
+    }
+}
+
+priv fn update_statement(mut p: Parser) fails { Refused } {
+    table(mut p)?
+    need_word(mut p, "set")?
+    loop {
+        p.out.writes.push(name(mut p)?)
+        need_op(mut p, "=")?
+        value(mut p)?
+        if !take_op(mut p, ",") { break }
+    }
+    where_clause(mut p)?
+}
+
+priv fn parse(sql: str) -> Statement fails { Refused } {
+    let p = Parser { tokens: lex(sql)?, out: Statement {} }
+    let first = p.tokens[0]
+    if first.kind != .Word { fail unsupported(p) }
+    let action = std.text.ascii_upper_str(first.text)
+    p.at = 1
+    match action {
+        "SELECT" => select_statement(mut p)?
+        "INSERT" => insert_statement(mut p)?
+        "UPDATE" => update_statement(mut p)?
+        "DELETE" => {
+            need_word(mut p, "from")?
+            table(mut p)?
+            where_clause(mut p)?
+        }
+        _ => fail Refused { reason: "$action statements are not allowed" }
+    }
+    if action != "SELECT" && take_word(mut p, "returning") { output(mut p)? }
+    let _ = take_op(mut p, ";")
+    if p.tokens[p.at].kind != .End { fail unsupported(p) }
+    p.out.action = action
+    p.out
+}
