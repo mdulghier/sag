@@ -1,12 +1,15 @@
 # Secure Agent Gateway (SAG)
 
+> [!CAUTION]
+> **SAG is experimental. Do not use it in production.**
+>
+> Blood 0.0.19 is pre-alpha. SAG listens on `127.0.0.1` without TLS. Anyone who
+> can connect directly to PostgreSQL with the same credentials can bypass the
+> policy.
+
 SAG is a PostgreSQL proxy written in Blood. Point an AI agent or any PostgreSQL
 client at SAG. A JSON policy controls which tables and columns it can read or
 change. SAG logs what ran and what it blocked.
-
-**Local experiment only.** Blood 0.0.19 is pre-alpha. SAG listens on
-`127.0.0.1` without TLS. Anyone who can connect directly to PostgreSQL with
-the same credentials can bypass the policy. Keep it out of production.
 
 In the shop example, the agent can change stock but can't set prices.
 
